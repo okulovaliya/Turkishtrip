@@ -1026,11 +1026,19 @@ function saveProfile(login, patch) {
 // Updates the in-memory meta immediately for instant UI feedback; in cloud
 // mode the live meta listener (see subscribeToActiveTeam) will also receive
 // the same values shortly after and re-render, which is harmless/idempotent.
-function saveTripMeta(patch) {
+async function saveTripMeta(patch) {
+  const { tripDate, createdAt, status } = activeTeamMeta;
+  if (useCloud) {
+    const result = await db.ref(teamPath("meta")).transaction(meta => {
+      if (!meta || meta.tripDate !== tripDate || meta.createdAt !== createdAt || meta.status !== status) return;
+      return { ...meta, ...patch };
+    }, undefined, false);
+    return result.committed;
+  }
   Object.assign(activeTeamMeta, patch);
-  if (patch.tripDate) activeTripDate = new Date(patch.tripDate);
-  if (useCloud) db.ref(teamPath("meta")).update(patch);
-  else persistLocal();
+  activeTripDate = new Date(patch.tripDate);
+  persistLocal();
+  return true;
 }
 
 function rerenderCurrentTab() {
@@ -1217,6 +1225,7 @@ function syncPauseSubscriptions() {
   }
 }
 function pauseBlockReason() {
+  if (RestStreak.frozen(getTodayStr(), activeTeamMeta)) return "Серия заморожена до новой цели или продления текущей. Личные паузы сохраняются.";
   if (!pauseLoaded) return 'Паузы не загружены. Обновите страницу, чтобы повторить загрузку.';
   const today = getTodayStr();
   if (hasActivityOn(currentUser.login, today)) return 'Сегодня уже есть активность — пауза не нужна.';
@@ -1282,7 +1291,8 @@ function renderPauseCard() {
   const active = hasActivityOn(currentUser.login, today);
   const blocked = pauseBlockReason();
   $('#pauseBalance').textContent = pauseLoaded ? `❄️ ${pauseRemaining()} из 5` : 'Загрузка…';
-  $('#openPauseBtn').hidden = paused;
+  const frozen = RestStreak.frozen(today, activeTeamMeta);
+  $('#openPauseBtn').hidden = paused || frozen;
   $('#openPauseBtn').disabled = pauseBusy || !!blocked;
   $('#cancelPauseBtn').hidden = !paused;
   $('#cancelPauseBtn').disabled = pauseBusy;
@@ -1290,6 +1300,11 @@ function renderPauseCard() {
     ? (active ? 'Сегодня есть активность. Отмените паузу, чтобы вернуть её в остаток.' : 'Сегодня день отдыха. Стрик сохранён.')
     : blocked || 'Пауза сохраняет серию, но не добавляет дней и баллов.';
   if (paused && !active) $('#homeStreak').textContent = `❄️ ${computeStreak(currentUser.login).current} ${daysWord(computeStreak(currentUser.login).current)} · пауза`;
+  if (frozen) {
+    const streak = computeStreak(currentUser.login).current;
+    $('#homeStreak').textContent = `❄️ ${streak} ${daysWord(streak)} · заморозка`;
+    $('#pauseStatus').textContent = blocked;
+  }
   const month = pauseCalendarMonth || today.slice(0, 7);
   const first = new Date(`${month}-01T00:00:00Z`);
   const count = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0)).getUTCDate();
@@ -1301,9 +1316,10 @@ function renderPauseCard() {
   const agg = dailyAggregates(currentUser.login);
   for (let day = 1; day <= count; day++) {
     const date = `${month}-${pad(day)}`;
-    const active = date <= today && agg[date] && (agg[date].steps > 0 || agg[date].workoutMinutes > 0);
-    const rest = date <= today && !active && rests.has(date);
-    const label = active ? 'Активность' : rest ? 'День отдыха' : date > today ? 'Впереди' : 'Без активности';
+    const frozenDay = date <= today && RestStreak.frozen(date, activeTeamMeta);
+    const active = !frozenDay && date <= today && agg[date] && (agg[date].steps > 0 || agg[date].workoutMinutes > 0);
+    const rest = frozenDay || (date <= today && !active && rests.has(date));
+    const label = frozenDay ? 'Заморозка между целями' : active ? 'Активность' : rest ? 'День отдыха' : date > today ? 'Впереди' : 'Без активности';
     cells.push(`<div class="pause-day ${active ? 'active' : rest ? 'rest' : ''} ${date === today ? 'today' : ''} ${date > today ? 'future' : ''}" aria-label="${date}: ${label}"><span>${day}</span><span aria-hidden="true">${active ? '🔥' : rest ? '❄️' : '·'}</span></div>`);
   }
   $('#pauseCalendar').innerHTML = cells.join('');
@@ -1366,7 +1382,7 @@ function wirePauseEvents() {
 function computeStreak(login) {
   const agg = dailyAggregates(login);
   const active = Object.keys(agg).filter(date => agg[date].steps > 0 || agg[date].workoutMinutes > 0);
-  return RestStreak.compute(active, pauseDatesFor(login), getTodayStr());
+  return RestStreak.compute(active, pauseDatesFor(login), getTodayStr(), activeTeamMeta);
 }
 
 function computeTeamTotals() {
@@ -1406,7 +1422,7 @@ function computeAchievements(login) {
 // reading it off the module-level `activities` cache — needed by leaveTeam,
 // which can act on a team that isn't the one currently loaded into that
 // cache (see summary at its call site).
-function summarizeActivityEntries(entriesObj, restDates = new Set()) {
+function summarizeActivityEntries(entriesObj, restDates = new Set(), meta = {}) {
   const list = Object.values(entriesObj || {});
   let totalSteps = 0, totalWorkouts = 0, totalWorkoutMinutes = 0, points = 0, maxWorkoutMinutes = 0;
   const byDate = {};
@@ -1430,7 +1446,7 @@ function summarizeActivityEntries(entriesObj, restDates = new Set()) {
   });
   const maxDaySteps = Object.values(stepsByDate).reduce((m, v) => Math.max(m, v), 0);
   const activeDates = Object.keys(byDate).filter((d) => byDate[d] > 0).sort();
-  const best = RestStreak.compute(activeDates, restDates, getTodayStr()).best;
+  const best = RestStreak.compute(activeDates, restDates, getTodayStr(), meta).best;
   return { totalSteps, totalWorkouts, totalWorkoutMinutes, points, bestStreak: best, entryCount: list.length, maxDaySteps, maxWorkoutMinutes, workoutTypesUsed, maxWorkoutMinutesByType };
 }
 
@@ -1539,39 +1555,31 @@ function checkGoalClosure() {
   if (!useCloud || !activeTeamMeta) return;
   if (activeTeamMeta.status === "completed") return;
   if (!activeTeamMeta.tripDate) return;
-  if (computeDaysLeft() < 0) closeActiveGoal();
+  if (activeTeamMeta.tripDate < getTodayStr()) closeActiveGoal();
 }
 
-// Freezes a summary into teams/{teamId}/history and flips meta to
-// "completed". Two people can easily have the app open at the same moment
-// right after the trip date — a plain read-then-write here would race and
-// both could push a duplicate history entry. Using a transaction on
-// meta/status makes the "who gets to close it" decision atomic: Firebase
-// retries the updater against the latest server value, so only the client
-// that actually flips status from non-"completed" to "completed" gets
-// result.committed === true and goes on to write the history entry; every
-// other simultaneous caller sees the already-"completed" value, aborts
-// (returns undefined) and does nothing further.
+// Compare the goal date inside the transaction so a concurrent extension wins.
 async function closeActiveGoal() {
   if (closingGoal) return;
   closingGoal = true;
   try {
     const closedAt = Date.now();
-    const result = await db.ref(teamPath("meta/status")).transaction((current) => {
-      if (current === "completed") return; // abort — already closed, don't touch it
-      return "completed";
-    });
-    if (!result.committed) return; // someone else won the race to close this goal
+    const teamId = activeTeamId;
+    const goal = activeTeamMeta;
     const historyEntry = {
-      name: activeTeamMeta.name || "",
-      destination: activeTeamMeta.destination || "",
-      tripDate: activeTeamMeta.tripDate || "",
-      startedAt: activeTeamMeta.createdAt || null,
+      name: goal.name || "",
+      destination: goal.destination || "",
+      tripDate: goal.tripDate,
+      startedAt: goal.createdAt || null,
       closedAt,
       summary: computeGoalSummary()
     };
-    await db.ref(teamPath("history")).push().set(historyEntry);
-    await db.ref(teamPath("meta/closedAt")).set(closedAt);
+    const result = await db.ref(`teams/${teamId}/meta`).transaction(meta => {
+      if (!meta || meta.status === "completed" || meta.tripDate !== goal.tripDate ||
+          meta.createdAt !== goal.createdAt || meta.tripDate >= getTodayStr()) return;
+      return { ...meta, status: "completed", closedAt };
+    }, undefined, false);
+    if (result.committed) await db.ref(`teams/${teamId}/history`).push().set(historyEntry);
   } finally {
     closingGoal = false;
   }
@@ -2003,7 +2011,7 @@ async function leaveTeam(teamId) {
       db.ref(`teams/${teamId}/activities/${login}`).once("value"),
       db.ref(`teams/${teamId}/profiles/${login}`).once("value")
     ]);
-    const snap = summarizeActivityEntries(actSnap.val(), pauseDatesFor(currentUser.login));
+    const snap = summarizeActivityEntries(actSnap.val(), pauseDatesFor(currentUser.login), teamMeta);
     if (snap.entryCount > 0) {
       const myName = (profSnap.val() && profSnap.val().name) || login;
       const cycleId = `left-${teamId}-${Date.now()}`;
@@ -2076,6 +2084,8 @@ async function leaveTeam(teamId) {
 }
 
 function logout() {
+  $("#yearReviewScreen").hidden = true;
+  yearReviewRequest += 1;
   clearTimeout(authSessionTimer);
   authSessionExpiresAt = 0;
   pauseCache = {};
@@ -2113,6 +2123,7 @@ function renderHome() {
     : "Начни серию сегодня!";
 
   renderPauseCard();
+  checkGoalClosure();
   const isGoalCompleted = activeTeamMeta.status === "completed";
   $("#editTripBtn").hidden = isGoalCompleted || !isTeamOwner();
   if (isGoalCompleted) {
@@ -2473,6 +2484,18 @@ function renderWeekChart() {
   });
 }
 
+function rankGoalMembers(summary) {
+  const members = Object.entries(summary || {})
+    .map(([login, member]) => ({ ...member, login, points: Number(member.points) || 0 }))
+    .sort((a, b) => b.points - a.points);
+  // Equal scores share a place, e.g. 1, 1, 3.
+  members.forEach((member, index) => {
+    const previous = members[index - 1];
+    member.rank = previous?.points === member.points ? previous.rank : index + 1;
+  });
+  return members;
+}
+
 // Shows/populates the "goal completed" card on Home. Reads the frozen
 // summary from the most recently closed history entry (not a live
 // recompute) so the numbers stay exactly what they were the moment the
@@ -2495,16 +2518,17 @@ function renderGoalCompletedCard(isCompleted) {
     ? `${name} · ${new Date(tripDate).toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" })}`
     : name;
 
-  $("#goalSummaryList").innerHTML = USERS.map((u) => {
-    const s = summary[u.login] || { totalSteps: 0, totalWorkoutMinutes: 0, points: 0 };
+  $("#goalSummaryList").innerHTML = rankGoalMembers(summary).map((s) => {
+    const u = USERS.find((user) => user.login === s.login);
     return `<li class="goal-summary-row">
-      <img class="goal-summary-avatar" src="${avatarSrc(u.avatar)}" alt="">
-      <span class="goal-summary-name">${u.name}</span>
+      <img class="goal-summary-avatar" src="${avatarSrc(u?.avatar)}" alt="">
+      <span class="goal-summary-name">${s.rank}. ${s.name || u?.name || s.login}</span>
       <span class="goal-summary-stat">${nf(s.totalSteps)} шагов · ${nf(s.totalWorkoutMinutes)} мин · ${nf(s.points)} очков</span>
     </li>`;
   }).join("");
 
   const isOwner = isTeamOwner();
+  $("#extendGoalBtn").hidden = !isOwner;
   $("#startNewGoalBtn").hidden = !isOwner;
   $("#goalCompletedHint").hidden = isOwner;
 }
@@ -2907,12 +2931,12 @@ async function setCachedPhoto(postId, dataUrl) {
 // paints it into its placeholder — called from the IntersectionObserver in
 // wirePhotoObserver, never eagerly, so cost scales with what people actually
 // scroll to rather than with total history (see photos/ doc comment up top).
-async function loadPostPhoto(postId, imgEl) {
+async function loadPostPhoto(postId, imgEl, teamId = activeTeamId) {
   const cached = await getCachedPhoto(postId);
   if (cached) { imgEl.src = cached; imgEl.classList.add("loaded"); return; }
   if (!useCloud || !db) return; // local demo mode inlines the photo already, nothing to fetch
   try {
-    const snap = await db.ref(teamPath(`photos/${postId}`)).once("value");
+    const snap = await db.ref(`teams/${teamId}/photos/${postId}`).once("value");
     const data = snap.val() && snap.val().data;
     if (!data) return;
     await setCachedPhoto(postId, data);
@@ -3230,7 +3254,7 @@ function renderTeam() {
       <div class="avatar" style="background:${gradCss(u.avatarGradient)}"><img class="avatar-icon-img" src="${avatarSrc(u.avatar)}" alt=""></div>
       <div class="tr-info">
         <div class="tr-name">${u.name}</div>
-        <div class="tr-sub">${nf(t.totalSteps)} шагов · ${t.totalWorkouts} тренировок · ${pauseDatesFor(u.login).has(getTodayStr()) && !hasActivityOn(u.login, getTodayStr()) ? "❄️" : "🔥"}${s.current}</div>
+        <div class="tr-sub">${nf(t.totalSteps)} шагов · ${t.totalWorkouts} тренировок · ${RestStreak.frozen(getTodayStr(), activeTeamMeta) || (pauseDatesFor(u.login).has(getTodayStr()) && !hasActivityOn(u.login, getTodayStr())) ? "❄️" : "🔥"}${s.current}</div>
       </div>
       <div class="tr-points">${nf(t.points)}</div>`;
     wrap.appendChild(row);
@@ -3288,6 +3312,696 @@ function closeAchievementsScreen() {
 }
 
 // ---------- RENDER: PROFILE ----------
+const YEAR_REVIEW_YEAR = 2026;
+let yearReviewRequest = 0;
+
+function computeYearReview(teamEntries, year, today) {
+  const entries = new Map();
+  for (const team of teamEntries) {
+    for (const [id, entry] of Object.entries(team || {})) {
+      if (entry && !entries.has(id)) entries.set(id, entry);
+    }
+  }
+
+  const activeDates = new Set();
+  const dailySteps = new Map();
+  const totals = { activeDays: 0, steps: 0, workouts: 0, minutes: 0, recordDay: null, longestWorkout: 0, workoutsByMonth: Array(12).fill(0),
+    workoutsByDay: Array(7).fill(0), workoutTypes: new Map() };
+  for (const entry of entries.values()) {
+    if (typeof entry.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(entry.date)
+      || entry.date.slice(0, 4) !== String(year) || entry.date > today) continue;
+    if (entry.type === "steps" && Number.isFinite(entry.steps) && entry.steps > 0) {
+      totals.steps += entry.steps;
+      dailySteps.set(entry.date, (dailySteps.get(entry.date) || 0) + entry.steps);
+    } else if (entry.type === "workout" && Number.isFinite(entry.workoutMinutes) && entry.workoutMinutes > 0) {
+      totals.workouts += 1;
+      const workoutType = typeof entry.workoutType === "string" ? entry.workoutType.trim() : "";
+      if (workoutType) totals.workoutTypes.set(workoutType, (totals.workoutTypes.get(workoutType) || 0) + 1);
+      const month = Number(entry.date.slice(5, 7));
+      if (month >= 1 && month <= 12) totals.workoutsByMonth[month - 1] += 1;
+      const weekday = new Date(entry.date).getUTCDay();
+      totals.workoutsByDay[(weekday + 6) % 7] += 1;
+      totals.minutes += entry.workoutMinutes;
+      totals.longestWorkout = Math.max(totals.longestWorkout, entry.workoutMinutes);
+    } else {
+      continue;
+    }
+    activeDates.add(entry.date);
+  }
+
+  totals.activeDays = activeDates.size;
+  for (const [date, steps] of dailySteps) {
+    const best = totals.recordDay;
+    if (!best || steps > best.steps || (steps === best.steps && date < best.date)) {
+      totals.recordDay = { date, steps };
+    }
+  }
+  return totals;
+}
+
+function yearReviewTeamDays(joinedAt, today) {
+  if (!Number.isFinite(joinedAt) || joinedAt <= 0) return null;
+  const joined = new Date(joinedAt + pauseUtcOffset * 60000);
+  if (!Number.isFinite(joined.getTime())) return null;
+  const start = [joined.toISOString().slice(0, 10), `${YEAR_REVIEW_YEAR}-01-01`].sort().pop();
+  const end = [today, `${YEAR_REVIEW_YEAR}-12-31`].sort()[0];
+  const elapsedDays = (Date.parse(end) - Date.parse(start)) / 86400000;
+  return Math.max(0, elapsedDays + 1);
+}
+
+function tallyYearReviewReactions(counts, feedReactions, login, now) {
+  const offsetMs = pauseUtcOffset * 60000;
+  const start = Date.UTC(YEAR_REVIEW_YEAR, 0, 1) - offsetMs;
+  const end = Date.UTC(YEAR_REVIEW_YEAR + 1, 0, 1) - offsetMs;
+  for (const byEmoji of Object.values(feedReactions || {})) {
+    for (const [emoji, byLogin] of Object.entries(byEmoji || {})) {
+      const timestamp = byLogin?.[login];
+      if (Number.isFinite(timestamp) && timestamp >= start && timestamp < end && timestamp <= now) {
+        counts.set(emoji, (counts.get(emoji) || 0) + 1);
+      }
+    }
+  }
+  return counts;
+}
+
+function yearReviewMessage(value, thresholds, messages) {
+  const index = thresholds.findIndex((threshold) => value < threshold);
+  return messages[index < 0 ? messages.length - 1 : index];
+}
+
+function yearReviewStepsMessage(steps) {
+  if (!steps) return "В этом году в ленте шагомера тихо. Интересно, куда захочется пойти в первый раз.";
+  const meters = steps * 0.7;
+  const distance = meters < 1000 ? `${nf(Math.round(meters))} м`
+    : `${nf(Math.round(meters / 100) / 10)} км`;
+  const marathons = Math.round(meters / 42195 * 10) / 10;
+  const marathonWord = Number.isInteger(marathons) ? pluralRu(marathons, "марафон", "марафона", "марафонов") : "марафона";
+  const comparison = yearReviewMessage(meters, [400, 5000, 42195], [
+    "Даже короткая прогулка может стать хорошим поводом выдохнуть.",
+    `Представьте стадион. На эти шаги набралось примерно ${nf(Math.round(meters / 400))} ${pluralRu(Math.round(meters / 400), "круг", "круга", "кругов")}.`,
+    `Это как ${nf(Math.floor(meters / 5000))} ${pluralRu(Math.floor(meters / 5000), "длинная прогулка", "длинные прогулки", "длинных прогулок")} по 5 км. Из тех, когда можно взять кофе и пойти куда глаза глядят.`,
+    `Если выложить все шаги в одну дорожку, получится примерно ${nf(marathons)} ${marathonWord}. Вот уж действительно «пойду пройдусь».`
+  ]);
+  return `Примерно ${distance} при длине шага 70 см. ${comparison}`;
+}
+
+const yearReviewMonthNames = new Intl.DateTimeFormat("ru-RU", { month: "long", timeZone: "UTC" });
+const yearReviewMonthLabels = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+
+function renderYearReviewMonthChart(monthCounts, peak) {
+  const chart = document.createElement("ol");
+  chart.className = "year-review-months-chart";
+  chart.setAttribute("aria-label", "Тренировки по месяцам 2026 года");
+  chart.style.setProperty("--active-month-count", monthCounts.filter((workouts) => workouts > 0).length);
+  monthCounts.forEach((workouts, index) => {
+    if (workouts === 0) return;
+    const month = yearReviewMonthNames.format(Date.UTC(YEAR_REVIEW_YEAR, index, 1));
+    const label = `${month}: ${nf(workouts)} ${pluralRu(workouts, "тренировка", "тренировки", "тренировок")}`;
+    const item = document.createElement("li");
+    item.setAttribute("aria-label", label);
+    item.title = label;
+    const track = document.createElement("span");
+    track.className = "year-review-month-track";
+    const bar = document.createElement("span");
+    bar.className = "year-review-month-bar";
+    if (workouts === peak) bar.classList.add("peak");
+    bar.style.height = `${workouts / peak * 100}%`;
+    track.append(bar);
+    const caption = document.createElement("span");
+    caption.textContent = yearReviewMonthLabels[index];
+    const count = document.createElement("span");
+    count.className = "year-review-month-count";
+    count.textContent = nf(workouts);
+    item.style.setProperty("--month-delay", chart.children.length * 75 + "ms");
+    item.append(track, count, caption);
+    chart.append(item);
+  });
+  return chart;
+}
+
+function renderYearReviewTeamAvatars(members) {
+  const roster = document.createElement("ul");
+  roster.className = "year-review-team-roster";
+  roster.setAttribute("aria-label", "Участники команды");
+  for (const member of members) {
+    const item = document.createElement("li");
+    const avatar = document.createElement("span");
+    avatar.className = "avatar year-review-team-avatar";
+    avatar.style.background = gradCss(member.avatarGradient);
+    const image = document.createElement("img");
+    image.className = "avatar-icon-img";
+    image.src = avatarSrc(member.avatar);
+    image.alt = "";
+    avatar.append(image);
+    const name = document.createElement("span");
+    name.className = "year-review-team-name";
+    name.textContent = member.name || member.login;
+    item.append(avatar, name);
+    item.style.setProperty("--entry-delay", Math.min(roster.children.length, 6) * 170 + "ms");
+    roster.append(item);
+  }
+  return roster;
+}
+
+function yearReviewFavoriteWorkout(workoutTypes) {
+  const count = Math.max(0, ...workoutTypes.values());
+  if (!count) return null;
+  const types = [...workoutTypes]
+    .filter(([, times]) => times === count)
+    .map(([type]) => type)
+    .sort((a, b) => a.localeCompare(b, "ru"));
+  const tied = types.length > 1;
+  const name = new Intl.ListFormat("ru", { type: "conjunction" }).format(types);
+  const detail = `${tied ? "По " : ""}${nf(count)} ${pluralRu(count, "раз", "раза", "раз")}`;
+  const message = tied
+    ? "В вашем расписании им одинаково везло. Интересно, что бы вы выбрали, если бы сегодня было время только на одну тренировку?"
+    : yearReviewMessage(count, [2, 6, 15], [
+      "У этой тренировки пока одно появление в вашем году. Может, оно запомнилось лучше, чем кажется.",
+      "Вы возвращались к ней снова. Вспомните, что нравилось больше всего — сам процесс или чувство после?",
+      "Похоже, решение «чем сегодня заняться?» иногда принималось само собой.",
+      "Если бы у вашего спортивного года был любимый маршрут, он бы точно вёл сюда."
+    ]);
+  return [tied ? "Любимые тренировки" : "Любимая тренировка", name, detail, "year-review-favorite", message];
+}
+
+function reviewPhotos(feed, login, now, teamId) {
+  const offset = pauseUtcOffset * 60000;
+  const start = Date.UTC(YEAR_REVIEW_YEAR, 0, 1) - offset;
+  const end = Date.UTC(YEAR_REVIEW_YEAR + 1, 0, 1) - offset;
+  return Object.entries(feed || {}).filter(([, post]) =>
+    post?.login === login && (post.hasPhoto || post.photoData) &&
+    post.ts >= start && post.ts < end && post.ts <= now
+  ).map(([id, post]) => ({ id, teamId, ts: post.ts, data: post.photoData }));
+}
+
+function createReviewCollage(photos) {
+  const album = document.createElement("div");
+  album.className = "review-album";
+  const collage = document.createElement("div");
+  collage.className = "review-collage";
+  const controls = document.createElement("div");
+  controls.className = "review-photo-controls";
+  controls.hidden = true;
+  album.append(collage, controls);
+
+  const sorted = [...photos].sort((a, b) => a.ts - b.ts);
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let paused = reduced.matches;
+  let timer;
+  let loading = false;
+  let cursor = 0;
+  let slot = 0;
+
+  const pause = document.createElement("button");
+  const next = document.createElement("button");
+  pause.type = next.type = "button";
+  pause.textContent = paused ? "Продолжить" : "Пауза";
+  next.textContent = "Следующее фото →";
+  controls.append(pause, next);
+
+  function active() {
+    return album.isConnected && album.closest(".story-active") && !album.closest("[hidden]");
+  }
+
+  function schedule() {
+    clearTimeout(timer);
+    if (!active() || paused || controls.hidden || loading) return;
+    timer = setTimeout(() => {
+      if (!active()) return;
+      if (document.hidden || !$("#photoLightbox").hidden) schedule();
+      else advance();
+    }, 3500);
+  }
+
+  async function advance() {
+    if (loading || !active()) return;
+    clearTimeout(timer);
+    loading = true;
+    next.disabled = true;
+    if (!collage.childElementCount) collage.setAttribute("aria-busy", "true");
+    try {
+      while (active() && sorted.length > collage.childElementCount) {
+        cursor %= sorted.length;
+        const photo = sorted[cursor];
+        const image = new Image();
+        try {
+          if (photo.data) image.src = photo.data;
+          else await loadPostPhoto(photo.id, image, photo.teamId);
+          if (!image.src) throw new Error("Снимок недоступен");
+          await image.decode();
+        } catch {
+          sorted.splice(cursor, 1);
+          continue;
+        }
+        if (!active()) return;
+        if (collage.childElementCount && !$("#photoLightbox").hidden) return;
+        cursor += 1;
+        const date = new Date(photo.ts + pauseUtcOffset * 60000);
+        const caption = date.toLocaleDateString("ru-RU", { day: "numeric", month: "long", timeZone: "UTC" });
+        image.alt = "";
+        image.draggable = false;
+        const existing = collage.children[slot];
+        const frame = existing || document.createElement("button");
+        frame.type = "button";
+        frame.className = "review-print";
+        frame.setAttribute("aria-label", "Открыть фотографию за " + caption);
+        frame.onclick = () => openPhotoLightbox(image.src);
+        const previous = frame.querySelector("img");
+        frame.replaceChildren(image, caption);
+        if (!existing) collage.append(frame);
+        else if (!reduced.matches) {
+          previous.className = "review-outgoing";
+          frame.append(previous);
+          const fade = previous.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 950, easing: "ease-in-out", fill: "forwards" });
+          fade.onfinish = () => previous.remove();
+        }
+        slot = (slot + 1) % 3;
+        if (collage.childElementCount === 3) break;
+      }
+    } finally {
+      loading = false;
+      next.disabled = false;
+      collage.removeAttribute("aria-busy");
+      controls.hidden = sorted.length <= 3;
+      collage.hidden = !sorted.length;
+      schedule();
+    }
+  }
+
+  pause.onclick = () => {
+    paused = !paused;
+    pause.textContent = paused ? "Продолжить" : "Пауза";
+    schedule();
+  };
+  next.onclick = advance;
+  collage.addEventListener("show-photos", () => {
+    if (collage.childElementCount < 3) advance();
+    else schedule();
+  });
+  return album;
+}
+
+function reviewWeekdayCard(counts) {
+  const names = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
+  const peak = Math.max(...counts);
+  const leaders = names.filter((name, i) => counts[i] === peak);
+  const tied = leaders.length > 1;
+  const title = tied ? "Любимые дни недели" : "Любимый день недели";
+  const value = leaders.length === 7 ? "Вся неделя" : new Intl.ListFormat("ru").format(leaders);
+  const unit = pluralRu(peak, "тренировка", "тренировки", "тренировок");
+  const detail = tied ? `В каждый из этих дней — ${nf(peak)} ${unit}` : `${nf(peak)} ${unit}`;
+  const lines = [
+    "«Начну с понедельника». А вы и правда начали!",
+    "Понедельник можно оставить для раскачки. Во вторник у вас уже свои планы.",
+    "Середина недели, а у вас как раз второе дыхание.",
+    "У кого-то в четверг маленькая пятница. У вас — большая тренировка.",
+    "Пятничные планы? Кажется, спортивная сумка уже у двери.",
+    "Вот за что мы любим субботу. Можно и потренироваться, и успеть на поздний завтрак.",
+    "Пока кто-то ждёт понедельника, у вас тренировка уже позади."
+  ];
+  const message = tied ? "В календаре ничья. Какой день оставим для тренировки на следующей неделе?"
+    : lines[counts.indexOf(peak)];
+  return [title, value, detail, "year-review-weekday", message];
+}
+
+const yearReviewMedalSymbols = {
+  "year-review-time": "◷",
+  "year-review-weekday": "☀︎",
+  "year-review-photos": "◎",
+  "year-review-days": "✦",
+  "year-review-month": "▥",
+  "year-review-steps": "➚",
+  "year-review-workouts": "ϟ",
+  "year-review-favorite": "✷",
+  "year-review-record": "◆",
+  "year-review-reactions": "♥",
+  "year-review-team": "∞"
+};
+
+function renderYearReviewMedal(variant) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "year-review-medal";
+  button.setAttribute("aria-label", "Показать оборот медали");
+  const medal = document.createElement("span");
+  medal.className = "year-review-medal-object";
+  medal.setAttribute("aria-hidden", "true");
+  const front = document.createElement("span");
+  front.className = "year-review-medal-face year-review-medal-front";
+  front.textContent = yearReviewMedalSymbols[variant];
+  const back = document.createElement("span");
+  back.className = "year-review-medal-face year-review-medal-back";
+  back.textContent = String(YEAR_REVIEW_YEAR);
+  medal.append(front, back);
+  button.append(medal);
+  button.addEventListener("click", () => {
+    const flipped = button.classList.toggle("flipped");
+    button.setAttribute("aria-label", flipped ? "Показать лицевую сторону медали" : "Показать оборот медали");
+  });
+  return button;
+}
+
+function renderYearReviewCards(totals, reactionCounts, team, photos) {
+  const photoCount = photos?.length ?? null;
+  const record = totals.recordDay;
+  const cards = totals.activeDays ? [
+    ["Активные дни", nf(totals.activeDays), null, "year-review-days",
+      yearReviewMessage(totals.activeDays, [15, 60, 120], [
+        "Вспомните один из этих дней. Может, это была прогулка, после которой домой вернулись с совсем другим настроением.",
+        "Среди всех дел года были дни, в которых нашлось место для движения. Хорошо, что это время досталось вам.",
+        "Любопытно, какой из этих дней вам хотелось бы прожить ещё раз. Может, тот, в который было лень начинать, а потом не хотелось заканчивать.",
+        "Хочется дать вам пять. За эти дни, за все «ещё чуть-чуть» и за то, сколько раз вы снова выходили на старт."
+      ])],
+    ["Шаги", nf(totals.steps), null, "year-review-steps", yearReviewStepsMessage(totals.steps)],
+    ["Тренировки", nf(totals.workouts), null, "year-review-workouts",
+      yearReviewMessage(totals.workouts, [1, 10, 40, 100], [
+        "Тренировок в журнале нет. Зато прогулки уже стали частью вашей истории этого года.",
+        "Есть особенное чувство после тренировки, на которую всё-таки нашлось время. Хорошо бы запомнить его.",
+        "В какой-то момент «надо бы потренироваться» сменилось на «сегодня у меня тренировка». Вот это приятно видеть.",
+        "Вы машина! Хотя машине всё равно, какая песня играет на последнем подходе. У вас наверняка есть любимая.",
+        "Кажется, спортивная форма в этом году чаще сушилась, чем лежала в шкафу. Снимаем шляпу."
+      ])],
+    record
+      ? ["Рекорд по шагам", nf(record.steps), record.date.slice(5).split("-").reverse().join("."), "year-review-record",
+        yearReviewMessage(record.steps, [5000, 10000, 20000], [
+          "Интересно, куда вы шли в этот день. Обычный маршрут? Или ноги сами понесли дальше?",
+          "Если вспомните, где были в этот день, сохраните маршрут. У него теперь есть маленькая история.",
+          "Интересно, заметили ли вы тогда, сколько прошли. Иногда понимаешь это только дома, когда наконец снимаешь обувь.",
+          "На месте ваших кроссовок мы бы попросили выходной."
+        ])]
+      : ["Самая долгая тренировка", `${nf(totals.longestWorkout)} мин`, null, "year-review-record",
+        yearReviewMessage(totals.longestWorkout, [20, 45, 75], [
+          "У этой тренировки теперь есть своё место в истории года. Помните, чем она закончилась?",
+          "Интересно, хотелось ли в тот день закончить раньше. Если да, тем приятнее теперь увидеть эту цифру.",
+          "У каждой длинной тренировки есть момент, когда время вдруг перестаёт тянуться. Может, в этот день он тоже был.",
+          "За эту тренировку можно отдельно пожать себе руку. Желательно уже сидя."
+        ])]
+  ] : [];
+  const months = totals.workoutsByMonth;
+  const peak = Math.max(...months);
+  if (peak > 0) {
+    const peakMonths = months.flatMap((workouts, index) => workouts === peak ? [index] : []);
+    const monthName = yearReviewMonthNames.format(Date.UTC(YEAR_REVIEW_YEAR, peakMonths[0], 1));
+    const tied = peakMonths.length > 1;
+    const monthTitle = tied ? "Месяцы на равных" : monthName[0].toUpperCase() + monthName.slice(1);
+    const message = tied
+      ? "Сразу несколько месяцев вышли в лидеры. Помните, какая тренировка тогда особенно зашла?"
+      : yearReviewMessage(peak, [4, 8, 15], [
+        "Вот в каком месяце вы чаще всего находили время на тренировку. Какая из них запомнилась?",
+        "В этом месяце у спортивной сумки явно было много дел.",
+        "Вот когда вы поймали тренировочный ритм. Может, тогда и появилась любимая тренировка?",
+        "Похоже, в этом месяце спортивная форма едва успевала высохнуть."
+      ]);
+    const unit = tied ? pluralRu(peak, "тренировке", "тренировки", "тренировок")
+      : pluralRu(peak, "тренировка", "тренировки", "тренировок");
+    const detail = `${tied ? "По " : ""}${nf(peak)} ${unit}`;
+    cards.splice(1, 0, ["Больше всего тренировок", monthTitle, detail, "year-review-month", message]);
+  }
+  if (totals.workouts) {
+    const hours = Math.floor(totals.minutes / 60);
+    const minutes = totals.minutes % 60;
+    const duration = [hours && `${nf(hours)} ч`, minutes && `${minutes} мин`].filter(Boolean).join(" ");
+    const timeCard = ["Время на тренировках", duration, null, "year-review-time",
+      yearReviewMessage(hours, [1, 10, 24], [
+        "Даже в самом плотном расписании нашлось несколько минут для себя.",
+        "Сложили все «у меня есть полчасика». Смотрите, сколько времени набралось!",
+        "Если поставить все тренировки подряд, на титрах уже точно захочется потянуться.",
+        "Представьте целые сутки в движении. А вы успели столько за год, ещё и с перерывами на кофе."
+      ])];
+    const favorite = yearReviewFavoriteWorkout(totals.workoutTypes);
+    const workoutIndex = cards.findIndex(([, , , variant]) => variant === "year-review-workouts");
+    const extra = [timeCard, favorite, reviewWeekdayCard(totals.workoutsByDay)].filter(Boolean);
+    cards.splice(workoutIndex + 1, 0, ...extra);
+  }
+  const breakdown = reactionCounts
+    ? [...reactionCounts].sort(([emojiA, countA], [emojiB, countB]) =>
+      countB - countA || emojiA.localeCompare(emojiB))
+    : [];
+  const reactionTotal = breakdown.reduce((total, [, count]) => total + count, 0);
+  cards.push(["Реакции в ленте", reactionCounts === null ? "—" : nf(reactionTotal),
+    reactionCounts === null ? "Не удалось загрузить реакции" : "Ваши реакции за 2026 год",
+    "year-review-reactions",
+    reactionCounts && yearReviewMessage(reactionTotal, [1, 10, 30, 75], [
+      "В этот раз реакции остались за кадром. Может, уже завтра кому-то достанется первое ваше сердечко.",
+      "Одно маленькое эмодзи иногда значит целое «Я вижу, как ты стараешься».",
+      "За этими эмодзи целая переписка без слов. Где-то «круто!», где-то «держись», где-то «я тоже так хочу».",
+      "Представьте, что вы выложили тренировку, а под ней уже чей-то огонёк. Вот этим человеком для друзей были вы.",
+      "У вас, кажется, есть особый дар замечать чужие маленькие победы. Как хорошо, когда в команде есть такой человек."
+    ])]);
+  cards.push(["Фотографии за год", photoCount === null ? "—" : nf(photoCount),
+    photoCount === null ? "Не удалось загрузить публикации" : "Ваши публикации с фото в ленте",
+    "year-review-photos", photoCount === null ? null : yearReviewMessage(photoCount, [1, 2, 12, 40], [
+      "В этом году всё самое интересное осталось за кадром.",
+      "Один кадр на весь год. Помните, чем тогда захотелось поделиться?",
+      "Иногда проще отправить фото, чем объяснять, какой красивый сегодня был закат.",
+      "Уже целый альбом! Какой снимок вы бы выбрали для обложки?",
+      "Кажется, у команды есть свой фотокорреспондент. Спасибо, что ловите эти моменты!"
+    ])]);
+  if (team) {
+    const duration = team.days === null
+      ? "Дата вступления неизвестна"
+      : `${nf(team.days)} ${daysWord(team.days)} вместе в ${YEAR_REVIEW_YEAR} году`;
+    const message = team.days === null ? "У команды тоже есть свои истории. Вспомните момент, когда вам особенно хотелось сказать «как здорово, что мы вместе»."
+      : yearReviewMessage(team.days, [1, 30, 90, 180], [
+        "В 2026 году у этой команды ещё нет общих дней. Будет интересно узнать, с чего начнётся ваша история.",
+        "Самое начало. Впереди ещё тот самый момент, когда кто-то напишет «Ну что, ещё кружок?» и все согласятся.",
+        "Когда рядом есть кому написать «Я сегодня всё-таки выбрался на прогулку», даже обычная прогулка становится немного важнее.",
+        "Команда мечты — это когда у одного закончился запал, а у другого как раз нашлось лишнее «давай, я с тобой».",
+        "За столько дней наверняка набралось много мелочей, про которые знаете только вы. Вот из них и складывается ваше «мы»."
+      ]);
+    const originalTeam = team.id === "turkey-2026";
+    cards.push([
+      "Ваша команда",
+      team.name,
+      duration,
+      "year-review-team",
+      originalTeam ? "Вместе мы прошли два марафона!" : message
+    ]);
+  }
+
+  const container = $("#yearReviewCards");
+  container.replaceChildren(...cards.map(([label, value, detail, variant, message]) => {
+    const card = document.createElement("section");
+    card.className = "year-review-metric";
+    if (variant) card.classList.add(variant);
+    const title = document.createElement("h3");
+    title.className = "year-review-label";
+    title.textContent = label;
+    const content = document.createElement("div");
+    content.className = "year-review-content";
+    const metric = document.createElement("div");
+    metric.className = "year-review-value";
+    metric.textContent = value;
+    if (variant === "year-review-steps") {
+      metric.dataset.steps = totals.steps;
+      metric.style.setProperty("--steps-fit", `${145 / value.length}cqw`);
+    }
+    const header = document.createElement("div");
+    header.className = "year-review-metric-heading";
+    header.append(title);
+    if (yearReviewMedalSymbols[variant]) header.append(renderYearReviewMedal(variant));
+    content.append(header, metric);
+    if (detail) {
+      const caption = document.createElement("div");
+      caption.className = "year-review-caption";
+      caption.textContent = detail;
+      content.append(caption);
+    }
+    if (variant === "year-review-photos" && photoCount) content.append(createReviewCollage(photos));
+    if (variant === "year-review-month") content.append(renderYearReviewMonthChart(months, peak));
+    if (variant === "year-review-reactions" && breakdown.length) {
+      const list = document.createElement("ul");
+      list.className = "year-review-reaction-list";
+      list.setAttribute("aria-label", "Количество по эмодзи");
+      for (const [emoji, count] of breakdown) {
+        const item = document.createElement("li");
+        item.style.setProperty("--entry-delay", Math.min(list.children.length, 6) * 150 + "ms");
+        item.textContent = `${emoji} ${nf(count)}`;
+        list.append(item);
+      }
+      content.append(list);
+    }
+    if (message) {
+      const copy = document.createElement("p");
+      copy.className = "year-review-message";
+      copy.textContent = message;
+      content.append(copy);
+    }
+    if (variant === "year-review-team" && team.members?.length) {
+      content.append(renderYearReviewTeamAvatars(team.members));
+    }
+    card.append(content);
+    return card;
+  }));
+  $("#yearReviewProgress").replaceChildren(...cards.map(() => document.createElement("span")));
+  $("#yearReviewPosition").textContent = "";
+  $("#yearReviewCarousel").hidden = false;
+  container.scrollLeft = 0;
+  updateYearReviewPosition();
+}
+
+function updateYearReviewPosition() {
+  const slides = $("#yearReviewCards");
+  const count = slides.children.length;
+  if (!count || !slides.clientWidth) return;
+  const index = Math.max(0, Math.min(count - 1, Math.round(slides.scrollLeft / slides.clientWidth)));
+  const position = `${index + 1} / ${count}`;
+  if ($("#yearReviewPosition").textContent === position) return;
+  $("#yearReviewPosition").textContent = position;
+  Array.from(slides.children).forEach((card, i) => {
+    card.classList.toggle("story-active", i === index);
+  });
+  slides.children[index].querySelector(".review-collage")?.dispatchEvent(new Event("show-photos"));
+  animateReviewSteps(slides.children[index]);
+  Array.from($("#yearReviewProgress").children).forEach((segment, i) => {
+    segment.classList.toggle("seen", i < index);
+    segment.classList.toggle("current", i === index);
+  });
+  $("#yearReviewPrev").setAttribute("aria-disabled", String(index === 0));
+  $("#yearReviewNext").setAttribute("aria-disabled", String(index === count - 1));
+}
+
+let reviewCounterFrame = 0;
+let reviewCounterMetric = null;
+
+function animateReviewSteps(card) {
+  cancelAnimationFrame(reviewCounterFrame);
+  if (reviewCounterMetric) reviewCounterMetric.textContent = nf(reviewCounterMetric.dataset.steps);
+  const metric = card.querySelector("[data-steps]");
+  reviewCounterMetric = metric;
+  if (!metric) return;
+  const total = Number(metric.dataset.steps);
+  metric.textContent = nf(total);
+  if (!total || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+  const start = performance.now();
+  function tick(now) {
+    if (!metric.isConnected) return;
+    const progress = Math.min(1, Math.max(0, now - start) / 1900);
+    metric.textContent = nf(Math.round(total * progress * progress * (3 - 2 * progress)));
+    if (progress < 1) reviewCounterFrame = requestAnimationFrame(tick);
+  }
+  tick(start);
+}
+
+function replayYearReviewSlide(event) {
+  const card = event.target.closest(".story-active");
+  if (!card || event.target.closest("button") || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  if (window.getSelection()?.toString()) return;
+  card.classList.remove("story-active");
+  // Commit the reset so tapping the same slide restarts its entrance.
+  void card.offsetWidth;
+  card.classList.add("story-active");
+  animateReviewSteps(card);
+}
+
+function moveYearReviewSlide(direction) {
+  const slides = $("#yearReviewCards");
+  if (!slides.clientWidth) return;
+  const index = Math.round(slides.scrollLeft / slides.clientWidth);
+  const next = Math.max(0, Math.min(slides.children.length - 1, index + direction));
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  slides.scrollTo({ left: next * slides.clientWidth, behavior: reducedMotion ? "auto" : "smooth" });
+}
+
+function openYearReview() {
+  $("#appScreen").hidden = true;
+  $("#yearReviewScreen").hidden = false;
+  window.scrollTo(0, 0);
+  $("#yearReviewBack").focus({ preventScroll: true });
+  loadYearReview();
+}
+
+function closeYearReview() {
+  yearReviewRequest += 1;
+  $("#yearReviewScreen").hidden = true;
+  $("#appScreen").hidden = false;
+  $("#yearReviewOpen").focus();
+}
+
+async function loadYearReview() {
+  const request = ++yearReviewRequest;
+  if ($("#yearReviewScreen").hidden || !currentUser) return;
+
+  const status = $("#yearReviewStatus");
+  $("#yearReviewCarousel").hidden = true;
+  $("#yearReviewNote").hidden = true;
+  $("#yearReviewRetry").hidden = true;
+  status.textContent = "Собираем итоги…";
+
+  const uid = useCloud ? firebase.auth().currentUser?.uid : null;
+  try {
+    let teamEntries = [activities[currentUser.login]];
+    let team = null;
+    const now = Date.now();
+    const today = getTodayStr();
+    let reviewPictures = reviewPhotos(posts, currentUser.login, now, activeTeamId);
+    let reactionCounts = tallyYearReviewReactions(new Map(), reactions, currentUser.login, now);
+    if (uid) {
+      const currentTeamId = activeTeamId;
+      const teamName = activeTeamMeta.name || "Команда";
+      const memberships = await readTeamMemberships(uid);
+      const membership = memberships.find(({ teamId }) => teamId === currentTeamId);
+      const [entries, joinedAt, combinedReactions, photos] = await Promise.all([
+        Promise.all(memberships.map(async ({ teamId, login }) => {
+          const snap = await db.ref(`teams/${teamId}/activities/${login}`).once("value");
+          return snap.val();
+        })),
+        membership
+          ? db.ref(`teams/${currentTeamId}/members/${membership.login}/joinedAt`).once("value")
+            .then((snap) => snap.val())
+            .catch((error) => {
+              console.warn("Не удалось загрузить дату вступления в команду:", error);
+              return null;
+            })
+          : null,
+        Promise.all(memberships.map(async ({ teamId, login }) => {
+          const snap = await db.ref(`teams/${teamId}/reactions`).once("value");
+          return { feedReactions: snap.val(), login };
+        })).then((feeds) => {
+          const counts = new Map();
+          for (const { feedReactions, login } of feeds) {
+            tallyYearReviewReactions(counts, feedReactions, login, now);
+          }
+          return counts;
+        })
+          .catch((error) => {
+            console.warn("Не удалось загрузить реакции для итогов года:", error);
+            return null;
+          }),
+        Promise.all(memberships.map(async ({ teamId, login }) => {
+          const snap = await db.ref(`teams/${teamId}/posts`).once("value");
+          return reviewPhotos(snap.val(), login, now, teamId);
+        })).then(groups => groups.flat())
+          .catch(error => {
+            console.warn("Не удалось загрузить публикации:", error);
+            return null;
+          })
+      ]);
+      reviewPictures = photos;
+      teamEntries = entries;
+      reactionCounts = combinedReactions;
+      if (membership) team = {
+        id: currentTeamId,
+        name: teamName,
+        days: yearReviewTeamDays(joinedAt, today),
+        members: USERS
+      };
+    }
+    if (request !== yearReviewRequest || $("#yearReviewScreen").hidden) return;
+    const totals = computeYearReview(teamEntries, YEAR_REVIEW_YEAR, today);
+    status.textContent = totals.activeDays ? "" : "За 2026 год пока нет записей о шагах и тренировках.";
+    renderYearReviewCards(totals, reactionCounts, team, reviewPictures);
+    $("#yearReviewRetry").hidden = reactionCounts !== null && reviewPictures !== null;
+    $("#yearReviewNote").hidden = !uid || !totals.activeDays;
+  } catch (error) {
+    if (request !== yearReviewRequest || $("#yearReviewScreen").hidden) return;
+    console.warn("Не удалось загрузить итоги года:", error);
+    status.textContent = "Не удалось загрузить итоги по всем командам.";
+    $("#yearReviewRetry").hidden = false;
+  }
+}
+
 function renderProfile() {
   $("#profileAvatarImg").src = avatarSrc(currentUser.avatar);
   $("#profileAvatar").style.background = gradCss(currentUser.avatarGradient);
@@ -3385,18 +4099,16 @@ function renderTripHistory() {
     const dateLabel = h.tripDate
       ? new Date(h.tripDate).toLocaleDateString("ru-RU", { day: "numeric", month: "long", year: "numeric" })
       : "";
-    const members = Object.entries(h.summary || {})
-      .map(([login, m]) => ({ ...m, login }))
-      .sort((a, b) => (b.totalSteps || 0) - (a.totalSteps || 0))
-      .map((m, i) => {
+    const members = rankGoalMembers(h.summary)
+      .map((m) => {
         // "Me" always resolves to my current avatar, even for a goal closed
         // in a team I've since left/switched away from; teammates only
         // resolve if this happens to be the team currently open.
         const u = m.login === h.myLogin ? currentUser : USERS.find((x) => x.login === m.login);
-        const medal = medals[i];
+        const medal = medals[m.rank - 1];
         const rankClass = medal ? "trip-history-member-rank" : "trip-history-member-rank trip-history-member-rank-num";
-        return `<li class="trip-history-member${i === 0 ? " trip-history-member-top" : ""}">
-          <span class="${rankClass}">${medal || (i + 1)}</span>
+        return `<li class="trip-history-member${m.rank === 1 ? " trip-history-member-top" : ""}">
+          <span class="${rankClass}">${medal || m.rank}</span>
           <img class="trip-history-member-avatar" src="${avatarSrc(u ? u.avatar : "face1")}" alt="">
           <span class="trip-history-member-name">${m.name || ""}</span>
           <span class="trip-history-member-stat">${nf(m.totalSteps || 0)} шагов · ${nf(m.totalWorkoutMinutes || 0)} мин · ${nf(m.points || 0)} очков</span>
@@ -3492,12 +4204,15 @@ function afterAdd(kind, beforeUnlocked) {
 // Cloud-only: local demo mode has no concept of "other teams".
 async function otherTeamMemberships() {
   if (!useCloud || !firebase.auth().currentUser) return [];
-  const uid = firebase.auth().currentUser.uid;
+  const memberships = await readTeamMemberships(firebase.auth().currentUser.uid);
+  return memberships.filter(({ teamId }) => teamId !== activeTeamId);
+}
+
+async function readTeamMemberships(uid) {
   const snap = await db.ref(`users/${uid}/memberships`).once("value");
-  const memberships = snap.val() || {};
-  return Object.keys(memberships)
-    .filter((tid) => tid !== activeTeamId && memberships[tid] && memberships[tid].login)
-    .map((tid) => ({ teamId: tid, login: memberships[tid].login }));
+  return Object.entries(snap.val() || {})
+    .filter(([, membership]) => membership?.login)
+    .map(([teamId, { login }]) => ({ teamId, login }));
 }
 
 // Writes the full entry object (as-is) into every other team the account
@@ -3539,8 +4254,11 @@ async function refreshOtherTeamsLiveStats() {
   const others = await otherTeamMemberships();
   if (!others.length) { otherTeamsLiveStats = {}; return; }
   const entries = await Promise.all(others.map(async ({ teamId, login }) => {
-    const snap = await db.ref(`teams/${teamId}/activities/${login}`).once("value");
-    return [teamId, summarizeActivityEntries(snap.val(), pauseDatesFor(currentUser.login))];
+    const [snap, meta] = await Promise.all([
+      db.ref(`teams/${teamId}/activities/${login}`).once("value"),
+      db.ref(`teams/${teamId}/meta`).once("value")
+    ]);
+    return [teamId, summarizeActivityEntries(snap.val(), pauseDatesFor(currentUser.login), meta.val() || {})];
   }));
   const next = {};
   entries.forEach(([teamId, stats]) => { next[teamId] = stats; });
@@ -4065,6 +4783,18 @@ function wireEvents() {
     body.hidden = !body.hidden;
   });
 
+  $("#yearReviewOpen").addEventListener("click", openYearReview);
+  $("#yearReviewBack").addEventListener("click", closeYearReview);
+  $("#yearReviewPrev").addEventListener("click", () => moveYearReviewSlide(-1));
+  $("#yearReviewNext").addEventListener("click", () => moveYearReviewSlide(1));
+  $("#yearReviewCards").addEventListener("scroll", updateYearReviewPosition, { passive: true });
+  $("#yearReviewCards").addEventListener("click", replayYearReviewSlide);
+  $("#yearReviewCards").addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    moveYearReviewSlide(event.key === "ArrowLeft" ? -1 : 1);
+  });
+  $("#yearReviewRetry").addEventListener("click", loadYearReview);
   $("#tripHistoryToggle").addEventListener("click", () => {
     const body = $("#tripHistoryBody");
     const chevron = $("#tripHistoryChevron");
@@ -4195,12 +4925,13 @@ function wireEvents() {
     rerenderCurrentTab();
   });
 
+  $("#extendGoalBtn").addEventListener("click", () => $("#editTripBtn").click());
   $("#editTripBtn").addEventListener("click", () => {
     tripModalMode = "edit";
-    $("#editTripModalTitle").textContent = "Изменить поездку ✈️";
+    $("#editTripModalTitle").textContent = activeTeamMeta.status === "completed" ? "Продлить цель" : "Изменить поездку ✈️";
     $("#tripNameInput").value = activeTeamMeta.name || "";
     $("#tripDestinationInput").value = activeTeamMeta.destination || "";
-    $("#tripDateInput").value = formatDate(activeTripDate);
+    $("#tripDateInput").value = activeTeamMeta.tripDate || formatDate(activeTripDate);
     $("#editTripError").hidden = true;
     openModal("editTripModal");
   });
@@ -4215,21 +4946,41 @@ function wireEvents() {
     openModal("editTripModal");
   });
 
-  $("#saveTripBtn").addEventListener("click", () => {
+  $("#saveTripBtn").addEventListener("click", async () => {
     if (!isTeamOwner()) { closeModal("editTripModal"); return; } // defense in depth — button is already hidden for non-owners
     const name = $("#tripNameInput").value.trim();
     const destination = $("#tripDestinationInput").value.trim();
     const tripDate = $("#tripDateInput").value;
-    if (!name || !destination || !tripDate) {
+    const today = getTodayStr();
+    if (!name || !destination || !tripDate || tripDate < today) {
+      $("#editTripError").textContent = tripDate && tripDate < today ? "Выберите сегодня или более позднюю дату" : "Заполните все поля";
       $("#editTripError").hidden = false;
       return;
     }
     const patch = { name, destination, tripDate };
-    if (tripModalMode === "new") {
-      Object.assign(patch, { status: "active", closedAt: null, createdAt: Date.now() });
+    const finish = activeTeamMeta.tripDate;
+    if (finish && finish < today) {
+      patch.streakBreaks = { ...activeTeamMeta.streakBreaks, [finish]: today };
+    }
+    if (tripModalMode === "new" || activeTeamMeta.status === "completed") {
+      Object.assign(patch, { status: "active", closedAt: null });
+    }
+    if (tripModalMode === "new") patch.createdAt = Date.now();
+    $("#saveTripBtn").disabled = true;
+    try {
+      if (!await saveTripMeta(patch)) {
+        $("#editTripError").textContent = "Цель уже изменилась. Откройте её заново.";
+        $("#editTripError").hidden = false;
+        return;
+      }
+    } catch {
+      $("#editTripError").textContent = "Не удалось сохранить цель. Повторите попытку.";
+      $("#editTripError").hidden = false;
+      return;
+    } finally {
+      $("#saveTripBtn").disabled = false;
     }
     closeModal("editTripModal");
-    saveTripMeta(patch);
     showToast("✈️", tripModalMode === "new" ? "Новая цель запущена!" : "Данные поездки обновлены!");
     rerenderCurrentTab();
   });

@@ -241,6 +241,7 @@
         <div class="card-title" id="goalCompletedTitle">🎉 Цель завершена</div>
         <div class="goal-completed-sub" id="goalCompletedSub"></div>
         <ul class="goal-summary-list" id="goalSummaryList"></ul>
+        <button type="button" class="btn btn-secondary btn-block" id="extendGoalBtn" hidden>Продлить цель</button>
         <button type="button" class="btn btn-primary btn-block" id="startNewGoalBtn" hidden>Начать новую цель ✈️</button>
         <p class="goal-completed-hint" id="goalCompletedHint" hidden>Дождитесь, пока владелец команды запустит новую цель</p>
       </div>
@@ -420,7 +421,10 @@
       </header>
 
       <div class="profile-card">
-        <div class="avatar avatar-lg" id="profileAvatar"><img class="avatar-icon-img" id="profileAvatarImg" src="avatars/face1.png" alt=""></div>
+        <div class="profile-avatar-row">
+          <div class="avatar avatar-lg" id="profileAvatar"><img class="avatar-icon-img" id="profileAvatarImg" src="avatars/face1.png" alt=""></div>
+          <button type="button" class="year-review-badge" id="yearReviewOpen" aria-label="Открыть итоги года «Мой 2026»">2026</button>
+        </div>
         <div class="profile-name" id="profileName">—</div>
         <div class="profile-sub" id="profileLogin">—</div>
         <div class="profile-goal" id="profileGoal">цель: — шагов/день</div>
@@ -585,6 +589,32 @@
     </header>
     <div class="achievements-body">
       <div class="badge-grid" id="badgeGrid"></div>
+    </div>
+  </section>
+
+  <section id="yearReviewScreen" class="screen" aria-labelledby="yearReviewTitle" hidden>
+    <header class="app-header achievements-header">
+      <button type="button" class="icon-btn achievements-back" id="yearReviewBack" aria-label="Назад в профиль">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M15 5l-7 7 7 7"/>
+        </svg>
+        Назад
+      </button>
+      <h2 id="yearReviewTitle">Мой 2026</h2>
+    </header>
+    <div class="year-review-body">
+      <p class="year-review-status" id="yearReviewStatus" role="status"></p>
+      <button type="button" class="btn btn-secondary btn-sm" id="yearReviewRetry" hidden>Повторить</button>
+      <div id="yearReviewCarousel" role="region" aria-label="Карточки итогов года" hidden>
+        <div class="year-review-progress" id="yearReviewProgress" aria-hidden="true"></div>
+        <div class="year-review-slides" id="yearReviewCards" tabindex="0" aria-label="Листайте свайпом или стрелками"></div>
+        <div class="year-review-nav">
+          <button type="button" class="btn btn-secondary btn-sm" id="yearReviewPrev" aria-label="Предыдущая карточка">←</button>
+          <span id="yearReviewPosition" aria-live="polite"></span>
+          <button type="button" class="btn btn-secondary btn-sm" id="yearReviewNext" aria-label="Следующая карточка">→</button>
+        </div>
+      </div>
+      <p class="year-review-note" id="yearReviewNote" hidden>По доступным записям. Активность из покинутых команд учтена, если её копия сохранилась в одной из текущих команд.</p>
     </div>
   </section>
 
