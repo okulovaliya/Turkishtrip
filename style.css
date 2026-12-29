@@ -1545,11 +1545,10 @@ input[type="date"]::-webkit-calendar-picker-indicator {
   font-size: 20px;
 }
 .year-review-nav button[aria-disabled="true"] { opacity: 0.45; }
-.year-review-note, .year-review-status, #yearReviewPosition {
+.year-review-status, #yearReviewPosition {
   color: var(--text-dim);
   font-size: 13px;
 }
-.year-review-note { margin: 14px 0 0; }
 .year-review-status:empty { margin: 0; }
 .year-review-time, .year-review-weekday, .year-review-photos {
   justify-content: center;

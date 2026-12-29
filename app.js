@@ -3884,15 +3884,11 @@ function animateReviewSteps(card) {
   tick(start);
 }
 
-function replayYearReviewSlide(event) {
+function handleYearReviewTap(event) {
   const card = event.target.closest(".story-active");
-  if (!card || event.target.closest("button") || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  if (window.getSelection()?.toString()) return;
-  card.classList.remove("story-active");
-  // Commit the reset so tapping the same slide restarts its entrance.
-  void card.offsetWidth;
-  card.classList.add("story-active");
-  animateReviewSteps(card);
+  if (!card || event.target.closest("button") || window.getSelection()?.toString()) return;
+  const { left, width } = card.getBoundingClientRect();
+  moveYearReviewSlide(event.clientX < left + width / 2 ? -1 : 1);
 }
 
 function moveYearReviewSlide(direction) {
@@ -3925,7 +3921,6 @@ async function loadYearReview() {
 
   const status = $("#yearReviewStatus");
   $("#yearReviewCarousel").hidden = true;
-  $("#yearReviewNote").hidden = true;
   $("#yearReviewRetry").hidden = true;
   status.textContent = "Собираем итоги…";
 
@@ -3993,7 +3988,6 @@ async function loadYearReview() {
     status.textContent = totals.activeDays ? "" : "За 2026 год пока нет записей о шагах и тренировках.";
     renderYearReviewCards(totals, reactionCounts, team, reviewPictures);
     $("#yearReviewRetry").hidden = reactionCounts !== null && reviewPictures !== null;
-    $("#yearReviewNote").hidden = !uid || !totals.activeDays;
   } catch (error) {
     if (request !== yearReviewRequest || $("#yearReviewScreen").hidden) return;
     console.warn("Не удалось загрузить итоги года:", error);
@@ -4788,7 +4782,7 @@ function wireEvents() {
   $("#yearReviewPrev").addEventListener("click", () => moveYearReviewSlide(-1));
   $("#yearReviewNext").addEventListener("click", () => moveYearReviewSlide(1));
   $("#yearReviewCards").addEventListener("scroll", updateYearReviewPosition, { passive: true });
-  $("#yearReviewCards").addEventListener("click", replayYearReviewSlide);
+  $("#yearReviewCards").addEventListener("click", handleYearReviewTap);
   $("#yearReviewCards").addEventListener("keydown", (event) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
